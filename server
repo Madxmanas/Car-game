@@ -1,0 +1,184 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+
+const PORT = process.env.PORT || 3000;
+const LAPS = 3;
+const N = 400; // track segments
+const COLORS = ['#ff4d4d', '#4da3ff', '#ffd23b', '#4dff88'];
+const lobbies = {};
+
+const app = express();
+app.use(express.static(__dirname + '/public'));
+const server = http.createServer(app);
+const io = new Server(server);
+
+// Closed loop track (center line). Every phone builds the road from these points.
+const TRACK = [];
+for (let i = 0; i < N; i++) {
+  const t = (i / N) * Math.PI * 2;
+  const r = 900 * (1 + 0.22 * Math.sin(3 * t) + 0.1 * Math.cos(5 * t) + 0.05 * Math.sin(7 * t));
+  TRACK.push([+(Math.cos(t) * r).toFixed(1), +(Math.sin(t) * r).toFixed(1)]);
+}
+
+function newCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  let code;
+  do {
+    code = '';
+    for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
+  } while (lobbies[code]);
+  return code;
+}
+
+function publicLobby(l) {
+  return {
+    code: l.code,
+    host: l.host,
+    phase: l.phase,
+    track: TRACK,
+    players: l.players.map(p => ({ id: p.id, name: p.name, color: p.color })),
+  };
+}
+
+function addPlayer(socket, code, name, ack) {
+  const l = lobbies[code];
+  const used = l.players.map(p => p.color);
+  l.players.push({
+    id: socket.id,
+    name: String(name || 'Driver').slice(0, 12),
+    color: COLORS.find(c => !used.includes(c)),
+    s: 0, // distance along track, in segments (can be negative before the line)
+    d: 0, // lateral position: -1 = left curb, 1 = right curb
+    speed: 0,
+    finished: false,
+    finishTime: 0,
+    input: { l: false, r: false, g: false, b: false },
+  });
+  socket.join(code);
+  socket.data.code = code;
+  ack({ ok: true, code });
+  io.to(code).emit('lobby', publicLobby(l));
+}
+
+// Shared physics. Runs on the server so every phone sees the same race.
+function step(l, dt) {
+  for (const p of l.players) {
+    if (p.finished) {
+      p.speed = Math.max(0, p.speed - 20 * dt);
+      p.s += p.speed * dt;
+      continue;
+    }
+    const inp = p.input;
+    const offRoad = Math.abs(p.d) > 1;
+    const vmax = offRoad ? 14 : 30;
+    if (inp.g) p.speed += 14 * dt;
+    else if (inp.b) p.speed -= 24 * dt;
+    else p.speed -= 4 * dt;
+    p.speed = Math.min(Math.max(p.speed, 0), vmax);
+    const steer = (inp.r ? 1 : 0) - (inp.l ? 1 : 0);
+    p.d = Math.min(1.6, Math.max(-1.6, p.d + steer * 1.4 * dt * Math.min(1, p.speed / 10)));
+    p.s += p.speed * dt;
+    if (p.s >= LAPS * N) {
+      p.finished = true;
+      p.finishTime = (Date.now() - l.startedAt) / 1000;
+    }
+  }
+}
+
+function snapshot(l, now) {
+  const ranking = [...l.players].sort((a, b) => {
+    if (a.finished && b.finished) return a.finishTime - b.finishTime;
+    if (a.finished !== b.finished) return a.finished ? -1 : 1;
+    return b.s - a.s;
+  });
+  return {
+    phase: l.phase,
+    laps: LAPS,
+    countdown: l.phase === 'countdown' ? Math.ceil((l.countdownEnd - now) / 1000) : 0,
+    players: l.players.map(p => ({
+      id: p.id,
+      name: p.name,
+      color: p.color,
+      s: p.s,
+      d: p.d,
+      speed: p.speed,
+      lap: Math.min(LAPS, Math.floor(Math.max(p.s, 0) / N) + 1),
+      finished: p.finished,
+      time: p.finishTime,
+      place: ranking.indexOf(p) + 1,
+    })),
+  };
+}
+
+io.on('connection', socket => {
+  socket.on('create', (data, ack) => {
+    const code = newCode();
+    lobbies[code] = { code, host: socket.id, phase: 'waiting', players: [], countdownEnd: 0, startedAt: 0 };
+    addPlayer(socket, code, data && data.name, ack);
+  });
+
+  socket.on('join', (data, ack) => {
+    const code = String((data && data.code) || '').toUpperCase().trim();
+    const l = lobbies[code];
+    if (!l) return ack({ error: 'No lobby with that code.' });
+    if (l.phase !== 'waiting') return ack({ error: 'That race already started.' });
+    if (l.players.length >= 4) return ack({ error: 'That lobby is full (4 players max).' });
+    addPlayer(socket, code, data && data.name, ack);
+  });
+
+  socket.on('start', () => {
+    const l = lobbies[socket.data.code];
+    if (!l || l.host !== socket.id) return;
+    if (l.phase !== 'waiting' && l.phase !== 'finished') return;
+    l.players.forEach((p, i) => {
+      p.s = -i * 4; // staggered grid
+      p.d = i % 2 ? 0.5 : -0.5;
+      p.speed = 0;
+      p.finished = false;
+      p.finishTime = 0;
+    });
+    l.phase = 'countdown';
+    l.countdownEnd = Date.now() + 3000;
+    io.to(l.code).emit('lobby', publicLobby(l));
+  });
+
+  socket.on('input', inp => {
+    const l = lobbies[socket.data.code];
+    const p = l && l.players.find(x => x.id === socket.id);
+    if (p && inp) p.input = { l: !!inp.l, r: !!inp.r, g: !!inp.g, b: !!inp.b };
+  });
+
+  socket.on('disconnect', () => {
+    const l = lobbies[socket.data.code];
+    if (!l) return;
+    l.players = l.players.filter(p => p.id !== socket.id);
+    if (l.players.length === 0) {
+      delete lobbies[l.code];
+      return;
+    }
+    if (l.host === socket.id) l.host = l.players[0].id;
+    io.to(l.code).emit('lobby', publicLobby(l));
+  });
+});
+
+let last = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  for (const code in lobbies) {
+    const l = lobbies[code];
+    if (l.phase === 'countdown' && now >= l.countdownEnd) {
+      l.phase = 'racing';
+      l.startedAt = now;
+    }
+    if (l.phase === 'racing') {
+      step(l, dt);
+      if (l.players.every(p => p.finished)) l.phase = 'finished';
+    }
+    io.to(code).emit('state', snapshot(l, now));
+  }
+}, 33);
+
+server.listen(PORT, () => console.log('Slipstream running on port ' + PORT));
